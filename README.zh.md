@@ -13,7 +13,7 @@ CEMU 是一个纯 Python 实现的 CUDA GPU 行为模拟器，用于**并行算�
 - **Race Fuzzing**：多轮随机调度交织，逐地址比较输出值集合，自动确认数据竞争
 - **Shared Memory Bank 冲突**：32-Bank 模型，实时检测
 - **Global Memory Coalescing**：分析 Warp 级访问地址的连续性与对齐
-- **Warp Divergence**：通过 AST 插桩 if/else 实现的分支发散追踪与每 Warp 路径分析
+- **Warp Divergence**：通过 AST 插桩 if/else/while/for 实现的分支发散追踪，Counter 计数分析可检测不同迭代次数导致的发散
 - **Occupancy 计算**：基于资源用量的理论占用率
 - **多 GPU 模拟**：编排多个 GPU 设备，支持设备感知的内存分配、跨设备数据拷贝、每设备独立诊断报告
 
@@ -31,7 +31,7 @@ cd CEMU
 ### 运行 Demo
 
 ```bash
-python3 demos/Demo.py       # 9 项功能测试（含多 GPU）
+python3 demos/Demo.py       # 10 项功能测试（含多 GPU + 可视化）
 python3 demos/DivergenceDemo.py  # 分支发散测试
 ```
 
@@ -62,6 +62,34 @@ Report = Sim.Run(Deterministic=False, FuzzRounds=20)
 print(Report.HasRace)
 print(Report.RaceDetails)
 print(Report.CoalescingRatio)
+```
+
+### 串行 Kernel + 可视化
+
+```python
+from Cemu import CUDASimulator, MemoryViz
+
+Sim = CUDASimulator()
+Data = Sim.Malloc(8, 'float32')
+Data.Fill([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+
+# 串行执行多个 kernel
+Sim.Launch(lambda C, D: D.__setitem__(C.GlobalThreadIndex,
+    D[C.GlobalThreadIndex] + 1.0), Args=(Data,))
+Sim.Run()
+S1 = [Data.GetItem(i) for i in range(8)]
+
+Sim.Launch(lambda C, D: D.__setitem__(C.GlobalThreadIndex,
+    D[C.GlobalThreadIndex] * 2.0), Args=(Data,))
+Sim.Run()
+S2 = [Data.GetItem(i) for i in range(8)]
+
+# HTML 可视化，点击列头切换 ColorMap
+MemoryViz.View([
+    {"label": "初始",     "arrays": {"Data": [1,2,3,4,5,6,7,8]}},
+    {"label": "+1 后",    "arrays": {"Data": S1}},
+    {"label": "x2 后",    "arrays": {"Data": S2}},
+], OutputPath="result.html")
 ```
 
 ### 多 GPU 示例
@@ -101,6 +129,7 @@ print(Report.GetDeviceReport(1).BankConflicts)
 | `CUDASimulator` | 统一单/多 GPU 模拟器 |
 | `DeviceReport` | 单设备诊断报告 |
 | `MultiGPUReport` | 聚合多 GPU 报告 |
+| `MemoryViz` | 交互式 HTML 内存可视化 |
 | `DeviceBuffer` | 全局内存 |
 | `SharedArray` | 共享内存（Block 内共享） |
 | `KernelContext` | 线程上下文 |
@@ -123,6 +152,7 @@ Cemu/
 ├── Context.py             # KernelContext
 ├── Instrumenter.py        # AST 变换 (kernel → generator)
 ├── Scheduler.py           # WarpScheduler
+├── Visualizer.py          # MemoryViz（交互式 HTML 内存视图）
 ├── Report.py              # DeviceReport, MultiGPUReport
 └── Analysis/
     ├── RaceDetector.py

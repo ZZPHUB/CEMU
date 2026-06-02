@@ -13,7 +13,7 @@ No real GPU required. No third-party dependencies. Only the Python standard libr
 - **Race fuzzing**: multiple random-schedule rounds with per-address output comparison — automatically confirms data races
 - **Shared memory bank conflicts**: 32-bank model with real-time detection
 - **Global memory coalescing**: warp-level address contiguity and alignment analysis
-- **Warp divergence**: branch divergence tracking via AST-instrumented if/else with per-warp path analysis
+- **Warp divergence**: branch divergence tracking via AST-instrumented if/else/while/for with Counter-based per-warp analysis (detects different iteration counts)
 - **Occupancy calculation**: theoretical occupancy based on resource usage
 - **Multi-GPU simulation**: orchestrate multiple GPU devices with device-aware memory allocation, cross-device memcpy, and per-device diagnostic reports
 
@@ -31,7 +31,7 @@ cd CEMU
 ### Run Demos
 
 ```bash
-python3 demos/Demo.py              # 9 feature tests (including multi-GPU)
+python3 demos/Demo.py              # 10 feature tests (including multi-GPU + visualization)
 python3 demos/DivergenceDemo.py    # warp divergence tests
 ```
 
@@ -90,6 +90,35 @@ print(Report.GetDeviceReport(0).CoalescingRatio)
 print(Report.GetDeviceReport(1).BankConflicts)
 ```
 
+### Serial Kernels + Visualization Example
+
+```python
+from Cemu import CUDASimulator, MemoryViz
+
+Sim = CUDASimulator()
+Data = Sim.Malloc(8, 'float32')
+Data.Fill([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+
+# Run multiple kernels serially on the same data
+Sim.Launch(lambda Ctx, D: D.__setitem__(Ctx.GlobalThreadIndex,
+    D[Ctx.GlobalThreadIndex] + 1.0), Args=(Data,))
+Sim.Run()
+AfterK1 = [Data.GetItem(i) for i in range(8)]
+
+Sim.Launch(lambda Ctx, D: D.__setitem__(Ctx.GlobalThreadIndex,
+    D[Ctx.GlobalThreadIndex] * 2.0), Args=(Data,))
+Sim.Run()
+AfterK2 = [Data.GetItem(i) for i in range(8)]
+
+# Interactive HTML report with ColorMap
+MemoryViz.View([
+    {"label": "Initial",  "arrays": {"Data": [1,2,3,4,5,6,7,8]}},
+    {"label": "After +1", "arrays": {"Data": AfterK1}},
+    {"label": "After x2", "arrays": {"Data": AfterK2}},
+], OutputPath="result.html")
+# Click any column header in the HTML to set the Colormap
+```
+
 ## API Overview
 
 | Class / Function | Purpose |
@@ -97,6 +126,7 @@ print(Report.GetDeviceReport(1).BankConflicts)
 | `CUDASimulator` | Unified single/multi-GPU simulator |
 | `DeviceReport` | Single-device diagnostic report |
 | `MultiGPUReport` | Aggregated multi-GPU report |
+| `MemoryViz` | Interactive HTML memory visualization |
 | `DeviceBuffer` | Global memory buffer |
 | `SharedArray` | Per-block shared memory |
 | `KernelContext` | Per-thread execution context |
@@ -119,6 +149,7 @@ Cemu/
 ├── Context.py             # KernelContext
 ├── Instrumenter.py        # AST transformation (kernel → generator)
 ├── Scheduler.py           # WarpScheduler
+├── Visualizer.py          # MemoryViz (interactive HTML memory view)
 ├── Report.py              # DeviceReport, MultiGPUReport
 └── Analysis/
     ├── RaceDetector.py

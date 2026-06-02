@@ -20,3 +20,12 @@ Cemu/*.so
 *.egg-info/
 dist/
 build/
+output/
+
+# Packaging
+*.whl
+*.tar.gz
+build_output/
+.venv/
+*.egg-info/
+build/

@@ -1,85 +1,81 @@
-from collections import defaultdict
+# ============================================================
+# CEMU BankAnalyzer — Shared Memory Bank Conflict Detection
+# CEMU Bank 冲突分析器 — 共享内存 Bank 冲突检测
+# ============================================================
+# 共享内存有 32 个 Bank，每 Bank 4 字节宽。
+# Shared memory has 32 banks, each 4 bytes wide.
+#
+# bank_id = (byte_offset) % 32 = (element_index * element_size) % 32
+# 如果同一 warp 的多个线程在同一指令中访问同一 Bank → Bank 冲突。
+# If multiple threads in the same warp access the same bank → bank conflict.
+#
+# Bank 冲突导致访问串行化（而非并行），降低性能。
+# Bank conflicts serialize accesses (instead of parallel), degrading performance.
 
 
 class BankAnalyzer:
     """
     Real-time shared memory bank conflict analyzer.
-
-    On each warp-level access:
-      bank_id = (byte_offset / element_size) % 32
-      If 2+ active threads in the warp map to the same bank_id → conflict
+    实时共享内存 Bank 冲突分析器。
+    
+    Records per-warp access patterns and detects when multiple lanes
+    hit the same bank in the same instruction.
+    记录每 Warp 的访问模式，检测同一指令中多个 Lane 命中同一 Bank 的情况。
     """
 
-    def __init__(self, ElementSize=4):
+    def __init__(self):
+        # _AccessMap: WarpId (全局唯一) → {BankId: set of LaneIds}
+        # 记录每个 warp 在当前指令中每个 bank 被哪些 lane 访问
+        # Records which lanes accessed which banks in the current instruction per warp
+        self._AccessMap = {}
+        # _Results: BankId → 冲突总次数 | BankId → total conflict count
+        self._Results = {}
+
+    def RecordAccess(self, BlockId, WarpId, LaneId, BankId):
         """
-        @param ElementSize: Size of each element in bytes (default 4 for float32/int32)
+        记录一次 Bank 访问 | Record a single bank access.
+        
+        :param BlockId: Block 索引
+        :param WarpId:  Warp 索引（Block 内）
+        :param LaneId:  Lane 索引 (0-31)
+        :param BankId:  访问的 Bank ID（0-31）
         """
-        self.ElementSize = ElementSize
-        self._PendingAccesses = defaultdict(list)  # (BlockId, WarpId) -> [(LaneId, BankId)]
-        self._ConflictCounts = defaultdict(int)    # BankId -> total conflicts
-        self._TotalWarpAccesses = 0
-        self._TotalConflicts = 0
+        # 创建全局唯一的 Warp key | Create globally unique warp key
+        WarpKey = f"{BlockId}.{WarpId}"
+        if WarpKey not in self._AccessMap:
+            self._AccessMap[WarpKey] = {}
+        WarpAccess = self._AccessMap[WarpKey]
 
-    def RecordAccess(self, BlockId, WarpId, LaneId, Index):
+        if BankId not in WarpAccess:
+            WarpAccess[BankId] = set()  # set() 创建空集合
+        WarpAccess[BankId].add(LaneId)
+
+        # 如果此 Bank 被 >= 2 个 Lane 访问 → 冲突
+        # If this bank is accessed by >= 2 lanes → conflict
+        if len(WarpAccess[BankId]) >= 2:
+            self._Results[BankId] = self._Results.get(BankId, 0) + 1
+
+    def FlushWarp(self, WarpId):
         """
-        Record a single thread's bank access.
-
-        @param BlockId: int
-        @param WarpId:  int
-        @param LaneId:  int (0-31)
-        @param Index:   int — element index within shared array
+        [未使用] 清除指定 Warp 的累积访问（指令边界调用）。
+        [Unused] Clear accumulated accesses for a warp (called at instruction boundary).
+        
+        :param WarpId: 全局 Warp key
+        :return: dict {BankId: conflict_count}
         """
-        BankId = (Index * self.ElementSize // 4) % 32
-        Key = (BlockId, WarpId)
-        self._PendingAccesses[Key].append((LaneId, BankId))
-
-    def FlushWarp(self, BlockId, WarpId):
-        """
-        Called at warp instruction boundary (after a _CemuRead or _CemuWrite).
-        Checks for conflicts among accumulated accesses, then clears.
-
-        @param BlockId: int
-        @param WarpId:  int
-        @return: dict {BankId: conflict_count} for contested banks this flush
-        """
-        Key = (BlockId, WarpId)
-        Accesses = self._PendingAccesses.pop(Key, [])
-        if not Accesses:
-            return {}
-
-        # Count threads per bank
-        BankThreads = defaultdict(set)
-        for LaneId, BankId in Accesses:
-            BankThreads[BankId].add(LaneId)
-
-        FlushConflicts = {}
-        for BankId, Lanes in BankThreads.items():
-            if len(Lanes) >= 2:
-                ConflictCount = len(Lanes) - 1  # N-1 conflicts for N threads on same bank
-                self._ConflictCounts[BankId] += ConflictCount
-                FlushConflicts[BankId] = ConflictCount
-                self._TotalConflicts += ConflictCount
-
-        self._TotalWarpAccesses += 1
-        return FlushConflicts
+        if WarpId in self._AccessMap:
+            del self._AccessMap[WarpId]
 
     def GetResults(self):
         """
-        @return: dict {BankId: total_conflict_count}
+        返回所有 Bank 冲突统计。
+        Return all bank conflict statistics.
+        
+        :return: dict {int BankId: int conflict_count}
         """
-        return dict(self._ConflictCounts)
-
-    def GetConflictRate(self):
-        """
-        @return: float — average conflicts per warp-level access
-        """
-        if self._TotalWarpAccesses == 0:
-            return 0.0
-        return self._TotalConflicts / self._TotalWarpAccesses
+        return dict(self._Results)
 
     def Reset(self):
-        """Reset all accumulated statistics."""
-        self._PendingAccesses = defaultdict(list)
-        self._ConflictCounts = defaultdict(int)
-        self._TotalWarpAccesses = 0
-        self._TotalConflicts = 0
+        """清空所有记录（每轮模拟前调用）| Clear all records (called before each round)"""
+        self._AccessMap = {}
+        self._Results = {}

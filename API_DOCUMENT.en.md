@@ -1,8 +1,8 @@
 # CEMU — CUDA Emulator API Document
 
-> **Version:** 1.2
+> **Version:** 1.3
 > **Purpose:** Algorithm verification on simulated CUDA GPU
-> **Core Capabilities:** Warp divergence, shared memory bank conflict, global memory coalescing, data race detection (including cross-block), occupancy calculation, random-interleaving race fuzzing, multi-GPU device orchestration
+> **Core Capabilities:** Warp divergence (if/else/while/for, Counter-based), shared memory bank conflict, global memory coalescing, data race detection (including cross-block), occupancy calculation, random-interleaving race fuzzing, multi-GPU device orchestration, interactive HTML memory visualization
 
 ---
 
@@ -16,6 +16,7 @@ Cemu/
 ├── Context.py               # KernelContext
 ├── Instrumenter.py          # AST transformation
 ├── Scheduler.py             # WarpScheduler
+├── Visualizer.py            # MemoryViz (interactive HTML memory view)
 ├── Report.py                # DeviceReport, MultiGPUReport
 └── Analysis/
     ├── __init__.py
@@ -565,8 +566,15 @@ def Transform(KernelFunc):
     │ Buf[Index] = Value                  │ yield from Buf._CemuWrite(Index, Value, Ctx)         │
     │ Ctx.SyncThreads()                   │ yield from Ctx._CemuSync()                           │
     │ Ctx.SharedArray(Size, DType)        │ Ctx.SharedArray(Size, DType) (unchanged — may raise) │
-    │ if cond: ... else: ...              │ yield from Ctx._CemuBranchEnter(N, 'if') / 'else'   │
-    │                                     │ (injected at each branch body start)                │
+    │ if cond: A else: B                  │ yield from Ctx._CemuBranchEnter(N, 'if') / 'else'   │
+    │ while cond: body                    │ { body: yield from _CemuBranchEnter(N, 'while') }   │
+    │                                     │ { body: ... yield from _CemuBranchEnter(N,          │
+    │                                     │          'while_back') } (loop-back at body end)    │
+    │ for x in iter: body                 │ { body: yield from _CemuBranchEnter(N, 'for') }     │
+    │                                     │ { body: ... yield from _CemuBranchEnter(N,          │
+    │                                     │          'for_back') } (loop-back at body end)      │
+    │ Buf[Idx] += Value (AugAssign)       │ yield from Buf._CemuWrite(Idx,                      │
+    │                                     │   (yield from Buf._CemuRead(Idx, Ctx)) + Value, Ctx)│
     │ Arithmetic / control flow           │ Unchanged                                            │
     └─────────────────────────────────────┴─────────────────────────────────────────────────────┘
 
@@ -891,6 +899,69 @@ def GetDeviceIds(self):
 
 ---
 
+### 3.10 MemoryViz (`Visualizer.py`)
+
+Interactive HTML memory visualization. Generates a self-contained HTML file
+with clickable column headers for dynamic ColorMap — no JavaScript knowledge
+required, no external dependencies.
+
+```python
+class MemoryViz:
+    """
+    Memory visualization utilities.
+    """
+```
+
+#### 3.10.1 View (Static Method)
+
+```python
+@staticmethod
+def View(Steps, OutputPath="memory_viz.html"):
+    """
+    Visualize arrays at one or multiple time steps.
+
+    :param Steps:
+        Single step (dict):
+          {"A": [1,2,3], "B": [4,5,6]}
+        Multi step (list of dict):
+          [
+            {"label": "Step0", "arrays": {"A": [1], "B": [4]}},
+            {"label": "Step1", "arrays": {"A": [2], "B": [5]}},
+          ]
+    :param OutputPath: Output HTML file path
+
+    Interactive features (in the browser):
+      - Click any column header → sets that column as the ColorMap
+      - Click Idx → clears the ColorMap
+      - Each step table is independent
+      - Row background: hsl(240→0, 70%, 85%) = blue→red gradient
+    """
+```
+
+#### 3.10.2 Examples
+
+```python
+from Cemu import MemoryViz
+
+# Single-step
+MemoryViz.View({
+    "Data": [1.0, 2.0, 3.0, 4.0, 5.0],
+    "Result": [0.0, 1.0, 4.0, 9.0, 16.0],
+})
+
+# Multi-step (serial kernels)
+AfterK1 = [2.0, 3.0, 4.0, 5.0]
+AfterK2 = [4.0, 6.0, 8.0, 10.0]
+
+MemoryViz.View([
+    {"label": "Step0", "arrays": {"Data": [1,2,3,4,5]}},
+    {"label": "Step1", "arrays": {"Data": AfterK1}},
+    {"label": "Step2", "arrays": {"Data": AfterK2}},
+])
+```
+
+---
+
 ## 4. Data Structures
 
 ### 4.1 AccessRecord
@@ -1020,19 +1091,32 @@ Run()
 
 ### 5.3 Branch Tracking
 
-At each `if`/`else` / `elif` branch point, the Instrumenter injects a
-`yield from Ctx._CemuBranchEnter(SiteId, 'if'/'else')` call at the start of
-each branch body. When a thread generator reaches a branch:
+The Instrumenter injects `yield from Ctx._CemuBranchEnter(SiteId, Path)` at
+branch bodies of `if`/`elif`/`else`/`while`/`for` statements:
 
-1. It yields a **BranchRecord** containing `(BlockId, WarpId, LaneId, BranchSite, Path)`
-2. The scheduler timestamps and collects it in the execution trace
-3. During report building, all BranchRecords are grouped by
-   `(BlockId, WarpId, BranchSite)`
-4. If a group contains both `'if'` and `'else'` paths → **divergent branch**
-5. `DivergenceRate = divergent_branches / total_branches`
+| Statement | Injection points | Path names |
+|-----------|-----------------|------------|
+| `if cond: A else: B` | A start, B start | `'if'`, `'else'` |
+| `while cond: body` | body start, body end | `'while'`, `'while_back'` |
+| `for x in iter: body` | body start, body end | `'for'`, `'for_back'` |
 
-Threads without an `else` clause only emit the `'if'` path. Such branches
-are never counted as divergent since there is no alternative path measured.
+For `while` and `for`, injecting at both start and end of the body enables
+iteration-count detection: a thread that loops back enters the body again,
+while one that exits does not. The difference in `_back` counts between
+threads in the same warp signals divergence in iteration count.
+
+**Counter-based analysis** (instead of simple path set comparison):
+
+1. Each `BranchRecord` `(BlockId, WarpId, LaneId, BranchSite, Path)` is collected
+2. Per-thread counters: `Counter(Path → count)` for each branch site
+3. Group by `(BlockId, WarpId, BranchSite)` within the same warp
+4. Compare the per-thread `Counter` tuples across lanes
+5. If any lane differs from others → **divergent branch**
+6. Missing counters (threads that never executed a branch) are treated as empty `Counter()`
+
+This detects divergence missed by simple set analysis: same path names but
+different counts (e.g., `{'while': 5}` vs `{'while': 2}`), or threads that
+never reach a branch vs threads that do (empty counter vs non-empty).
 
 ### 5.4 Epoch / Barrier Semantics
 
@@ -1227,4 +1311,4 @@ for Did in Report.GetDeviceIds():
     print(f"  Accesses:   {DevReport.TotalMemoryAccesses}")
 ```
 
-*End of API Document v1.2*
+*End of API Document v1.3*

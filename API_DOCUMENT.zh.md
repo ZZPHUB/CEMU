@@ -1,8 +1,8 @@
 # CEMU — CUDA 模拟器 API 文档
 
-> **版本:** 1.2
+> **版本:** 1.3
 > **用途:** 在模拟 CUDA GPU 上进行并行算法验证
-> **核心能力:** Warp 分支发散、共享内存 Bank 冲突、全局内存合并访问、数据竞争检测（含跨 Block）、占用率计算、随机交织 Race Fuzzing、多 GPU 设备编排
+> **核心能力:** Warp 分支发散（if/else/while/for、Counter 计数分析）、共享内存 Bank 冲突、全局内存合并访问、数据竞争检测（含跨 Block）、占用率计算、随机交织 Race Fuzzing、多 GPU 设备编排、交互式 HTML 内存可视化
 
 ---
 
@@ -16,6 +16,7 @@ Cemu/
 ├── Context.py               # KernelContext
 ├── Instrumenter.py          # AST 变换
 ├── Scheduler.py             # WarpScheduler
+├── Visualizer.py            # MemoryViz（交互式 HTML 内存视图）
 ├── Report.py                # DeviceReport, MultiGPUReport
 └── Analysis/
     ├── __init__.py
@@ -561,8 +562,13 @@ def Transform(KernelFunc):
     │ Buf[Index] = Value                  │ yield from Buf._CemuWrite(Index, Value, Ctx)         │
     │ Ctx.SyncThreads()                   │ yield from Ctx._CemuSync()                           │
     │ Ctx.SharedArray(Size, DType)        │ Ctx.SharedArray(Size, DType)（不变——可能引发异常）     │
-    │ if cond: ... else: ...              │ yield from Ctx._CemuBranchEnter(N, 'if') / 'else'   │
-    │                                     │（在每个分支体开头插入）                               │
+    │ if cond: A else: B                  │ yield from Ctx._CemuBranchEnter(N, 'if') / 'else'   │
+    │ while cond: body                    │ body 开头: _CemuBranchEnter(N, 'while')              │
+    │                                     │ body 末尾: _CemuBranchEnter(N, 'while_back')         │
+    │ for x in iter: body                 │ body 开头: _CemuBranchEnter(N, 'for')                │
+    │                                     │ body 末尾: _CemuBranchEnter(N, 'for_back')           │
+    │ Buf[Idx] += Value (AugAssign)       │ yield from Buf._CemuWrite(Idx,                       │
+    │                                     │   (yield from Buf._CemuRead(Idx, Ctx)) + Value, Ctx) │
     │ 算术/控制流                          │ 不变                                                │
     └─────────────────────────────────────┴─────────────────────────────────────────────────────┘
 
@@ -886,6 +892,46 @@ def GetDeviceIds(self):
 
 ---
 
+### 3.10 MemoryViz（`Visualizer.py`）
+
+交互式 HTML 内存可视化。生成自包含 HTML 文件，点击列头即可动态切换 ColorMap，
+无需 JavaScript 知识，无需外部依赖。
+
+```python
+class MemoryViz:
+    """
+    内存可视化工具。
+    """
+```
+
+#### 3.10.1 View（静态方法）
+
+```python
+@staticmethod
+def View(Steps, OutputPath="memory_viz.html"):
+    """
+    单时刻或多时刻数组可视化。
+
+    :param Steps:
+        单时刻（dict）:
+          {"A": [1,2,3], "B": [4,5,6]}
+        多时刻（list of dict）:
+          [
+            {"label": "Step0", "arrays": {"A": [1], "B": [4]}},
+            {"label": "Step1", "arrays": {"A": [2], "B": [5]}},
+          ]
+    :param OutputPath: 输出 HTML 文件路径
+
+    交互功能（浏览器中）:
+      - 点击任意列头 → 以该列为 ColorMap 着色整行
+      - 点击 Idx → 清除 ColorMap
+      - 每个 Step 表格独立
+      - 行背景色: hsl(240→0, 70%, 85%) = 蓝→红渐变
+    """
+```
+
+---
+
 ## 4. 数据结构
 
 ### 4.1 AccessRecord
@@ -1014,18 +1060,30 @@ Run()
 
 ### 5.3 分支追踪
 
-在每个 `if`/`else` / `elif` 分支点，Instrumenter 会在每个分支体的开头
-注入 `yield from Ctx._CemuBranchEnter(SiteId, 'if'/'else')` 调用。
-当线程生成器到达分支时：
+Instrumenter 在 `if`/`elif`/`else`/`while`/`for` 语句的分支体注入
+`yield from Ctx._CemuBranchEnter(SiteId, Path)` 调用：
 
-1. 产生一个 **BranchRecord**，包含 `(BlockId, WarpId, LaneId, BranchSite, Path)`
-2. 调度器为其打时间戳并收集到执行 Trace 中
-3. 报告构建时，所有 BranchRecord 按 `(BlockId, WarpId, BranchSite)` 分组
-4. 如果某组同时包含 `'if'` 和 `'else'` 路径 → **发散分支**
-5. `DivergenceRate = divergent_branches / total_branches`
+| 语句 | 注入点 | 路径名 |
+|------|--------|--------|
+| `if cond: A else: B` | A 开头, B 开头 | `'if'`, `'else'` |
+| `while cond: body` | body 开头, body 末尾 | `'while'`, `'while_back'` |
+| `for x in iter: body` | body 开头, body 末尾 | `'for'`, `'for_back'` |
 
-没有 `else` 子句的分支只产生 `'if'` 路径。此类分支永远不会被计为发散，
-因为没有测量到替代路径。
+`while`/`for` 在 body 末尾额外注入 `_back` 记录。如果线程完成一次迭代
+后回到条件判断（继续循环），会再次产生 body 开头的记录；
+如果线程退出循环，则不会。同一 warp 中 `_back` 计数不同 → 迭代次数发散。
+
+**Counter 计数分析**（替代简单的路径集合比较）：
+
+1. 每个 `BranchRecord` `(BlockId, WarpId, LaneId, BranchSite, Path)` 被收集
+2. 每线程每分支点的 `Counter(Path → count)` 被统计
+3. 按 `(BlockId, WarpId, BranchSite)` 分组，比较同一 warp 内各线程的 Counter
+4. 如果任何线程的计数与其他不同 → **发散分支**
+5. 缺失记录的线程视为空 Counter `()`（从未进入该分支体）
+
+此方法可检测集合分析遗漏的发散：相同路径名但不同次数
+（例如 `{'while': 5}` vs `{'while': 2}`），以及从未到达分支的线程
+（空 Counter vs 非空）。
 
 ### 5.4 Epoch / 屏障语义
 
@@ -1219,4 +1277,4 @@ for Did in Report.GetDeviceIds():
     print(f"  访问数：{DevReport.TotalMemoryAccesses}")
 ```
 
-*API 文档 v1.2 结束*
+*API 文档 v1.3 结束*
