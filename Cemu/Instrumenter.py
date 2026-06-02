@@ -118,6 +118,16 @@ class Instrumenter:
 
         TransformedFn = LocalVars[FuncName]
 
+        # 检查变换后的函数是否为生成器函数
+        # 如果 kernel 中没有任何需要变换的操作，变换后仍是普通函数，需抛出错误
+        # Verify the transformed function is a generator function
+        # If the kernel had no transformable ops, it stays a regular function → raise error
+        if not inspect.isgeneratorfunction(TransformedFn):
+            raise TypeError(
+                f"Kernel '{FuncName}' contains no memory accesses, sync calls, "
+                f"or branches. Kernels must have at least one such operation."
+            )
+
         # 返回变换后的函数（注意：因为包含 yield，它是生成器函数）
         # Return the transformed function (note: because it contains yield, it's a generator function)
         return TransformedFn

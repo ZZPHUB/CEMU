@@ -585,6 +585,8 @@ def Transform(KernelFunc):
     @return:            Generator function with same signature
 
     Raises TypeError if KernelFunc is not a function.
+    Raises TypeError if kernel contains no memory access, sync, or branch operations.
+    Lambda kernels not supported (source code not accessible).
     """
 ```
 
@@ -686,11 +688,11 @@ def Occupancy(self):
       - MaxWarpsPerSM (simulator config)
 
     Formula:
-      active_warps = min(
-          MaxWarpsPerSM,
-          floor(MaxSharedMemoryPerBlock / SharedMemoryPerBlock),
-          ThreadsPerBlock // WarpSize
-      )
+      warps_per_block = ThreadsPerBlock // WarpSize
+      max_blocks_by_warps = MaxWarpsPerSM // warps_per_block
+      max_blocks_by_shared = MaxSharedMemoryPerBlock // SharedMemoryPerBlock  (if > 0)
+      max_blocks = min(max_blocks_by_warps, max_blocks_by_shared)
+      active_warps = max_blocks × warps_per_block
       occupancy = active_warps / MaxWarpsPerSM
     """
 ```
@@ -709,6 +711,10 @@ def FuzzRoundsUsed(self):
 @property
 def ExecutionTimestamps(self):
     """int: Total simulated timestamp ticks (each yield = 1 tick)."""
+
+@property
+def DeviceId(self):
+    """int: GPU device ID that produced this report (0 .. DeviceCount-1)."""
 ```
 
 ---
@@ -1213,8 +1219,10 @@ Key semantics:
 | `ValueError` | `DeviceBuffer.Fill` | Length mismatch |
 | `TypeError` | `CUDASimulator.Launch` | KernelFn not callable |
 | `TypeError` | `Instrumenter.Transform` | Input not a function |
+| `TypeError` | `Instrumenter.Transform` | Kernel has no memory access, sync, or branch ops |
+| `TypeError` | `Instrumenter.Transform` | Kernel is a lambda (source not accessible) |
 | `TypeError` | `CUDASimulator.Memcpy` | Dst/Src not DeviceBuffer |
-| `RuntimeError` | `CUDASimulator.Run` | No kernel launched |
+| `RuntimeError` | `CUDASimulator.Run` | No kernel launched on any device |
 | `RuntimeError` | `CUDASimulator.GetReport` | Run not called yet |
 | `RuntimeError` | `KernelContext.SharedArray` | Exceeds MaxSharedMemoryPerBlock |
 | `DeadlockError` | `KernelContext._CemuSync` | Not all threads reach barrier |

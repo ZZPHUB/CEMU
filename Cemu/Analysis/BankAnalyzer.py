@@ -15,18 +15,11 @@
 
 class BankAnalyzer:
     """
-    Real-time shared memory bank conflict analyzer.
-    实时共享内存 Bank 冲突分析器。
-    
-    Records per-warp access patterns and detects when multiple lanes
-    hit the same bank in the same instruction.
-    记录每 Warp 的访问模式，检测同一指令中多个 Lane 命中同一 Bank 的情况。
+    Shared memory bank conflict analyzer.
+    共享内存 Bank 冲突分析器。
     """
 
     def __init__(self):
-        # _AccessMap: WarpId (全局唯一) → {BankId: set of LaneIds}
-        # 记录每个 warp 在当前指令中每个 bank 被哪些 lane 访问
-        # Records which lanes accessed which banks in the current instruction per warp
         self._AccessMap = {}
         # _Results: BankId → 冲突总次数 | BankId → total conflict count
         self._Results = {}
@@ -52,19 +45,10 @@ class BankAnalyzer:
 
         # 如果此 Bank 被 >= 2 个 Lane 访问 → 冲突
         # If this bank is accessed by >= 2 lanes → conflict
-        if len(WarpAccess[BankId]) >= 2:
+        # 使用 == 2 确保每对 (warp, bank) 只计一次，避免跨指令累加导致膨胀
+        # Using == 2 ensures each (warp, bank) pair is counted once, preventing inflation
+        if len(WarpAccess[BankId]) == 2:
             self._Results[BankId] = self._Results.get(BankId, 0) + 1
-
-    def FlushWarp(self, WarpId):
-        """
-        [未使用] 清除指定 Warp 的累积访问（指令边界调用）。
-        [Unused] Clear accumulated accesses for a warp (called at instruction boundary).
-        
-        :param WarpId: 全局 Warp key
-        :return: dict {BankId: conflict_count}
-        """
-        if WarpId in self._AccessMap:
-            del self._AccessMap[WarpId]
 
     def GetResults(self):
         """

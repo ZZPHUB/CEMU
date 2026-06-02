@@ -1,69 +1,72 @@
 # ============================================================
-# CEMU DivergenceAnalyzer — Warp Divergence Tracking
-# CEMU Warp 发散分析器 — Warp 分支发散追踪
+# CEMU DivergenceAnalyzer — Warp Divergence Analysis
 # ============================================================
-# 当同一 warp 中的线程走不同分支（if vs else）时发生 warp 发散。
 # Warp divergence occurs when threads in the same warp take different branches.
-#
-# 当前实现由 Instrumenter 注入 _CemuBranchEnter() 调用，运行时收集
-# BranchRecord，事后在 _BuildReport 中分析（不直接使用此类的 RecordBranch）。
-# Current implementation uses Instrumenter-injected _CemuBranchEnter() calls,
-# collects BranchRecords at runtime, and analyzes post-hoc in _BuildReport.
+# The Instrumenter injects _CemuBranchEnter() calls at each branch body during
+# AST transformation. BranchRecords are collected in the execution trace.
+# This analyzer post-processes the trace to compute divergence metrics.
+
+from collections import Counter
+from Cemu.Memory import BranchRecord
 
 
 class DivergenceAnalyzer:
     """
     Post-execution warp divergence analysis.
-    事后 Warp 发散分析。
-    
-    The Instrumenter injects _CemuBranchEnter() calls at each if/else
-    branch body during AST transformation. BranchRecords are collected
-    in the execution trace. During report building, they are grouped by
-    (BlockId, WarpId, BranchSite). If a group has both 'if' and 'else' → divergence.
-    
-    Instrumenter 在 AST 变换期间自动在每个 if/else 分支体开头注入
-    _CemuBranchEnter() 调用。BranchRecord 在执行 Trace 中被收集。
-    报告构建时按 (BlockId, WarpId, BranchSite) 分组，
-    如果同组同时出现 'if' 和 'else' → 发散。
+
+    Processes BranchRecord entries from the execution trace to detect
+    warp divergence. Uses per-thread Couter-based path tracking:
+    within each warp, if different threads have different path counters
+    at the same branch site, the branch is divergent.
     """
 
-    def __init__(self):
-        self._TotalBranches = 0         # 总分支数 | Total branches
-        self._DivergentBranches = 0     # 发散分支数 | Divergent branches
-        self._WarpBranchData = {}       # 每 Warp 的分支数据（未使用）| Per-warp branch data (unused)
-
-    def RecordBranch(self, WarpId, ActiveMaskBefore, ActiveMaskAfter):
+    @staticmethod
+    def FromTrace(Trace, BlockDimX):
         """
-        [遗留接口] 通过位掩码记录分支发散。
-        [Legacy] Record branch divergence via bitmask.
-        
-        :param WarpId:           Warp 标签 "Block0.Warp1"
-        :param ActiveMaskBefore: 分支前活跃线程位掩码 | Active mask before branch
-        :param ActiveMaskAfter:  分支后活跃线程位掩码 | Active mask after branch
-        :return: True if divergent
+        Analyze divergence from execution trace.
+
+        :param Trace:     list of AccessRecord/BranchRecord
+        :param BlockDimX: threads per block
+        :return: dict with keys:
+            TotalBranches    — total branch points encountered
+            DivergentBranches — branches where warp threads diverged
+            DivergenceRate   — divergent / total ratio
         """
-        self._TotalBranches += 1
-        IsDivergent = ActiveMaskBefore != ActiveMaskAfter
-        if IsDivergent:
-            self._DivergentBranches += 1
-        return IsDivergent
+        PerThreadCounts = {}
+        LanesAtSite = {}
 
-    def RecordBranchSimple(self, WarpId):
-        """[遗留] 简单分支记录 | [Legacy] Simple branch record"""
-        self._TotalBranches += 1
+        for Rec in Trace:
+            if isinstance(Rec, BranchRecord):
+                Key = (Rec.BlockId, Rec.WarpId, Rec.LaneId, Rec.BranchSite)
+                if Key not in PerThreadCounts:
+                    PerThreadCounts[Key] = Counter()
+                PerThreadCounts[Key][Rec.Path] += 1
 
-    def MarkDivergent(self, WarpId):
-        """[遗留] 标记发散 | [Legacy] Mark as divergent"""
-        self._DivergentBranches = min(self._DivergentBranches + 1, self._TotalBranches)
+                SiteKey = (Rec.BlockId, Rec.WarpId, Rec.BranchSite)
+                if SiteKey not in LanesAtSite:
+                    LanesAtSite[SiteKey] = set()
+                LanesAtSite[SiteKey].add(Rec.LaneId)
 
-    def GetDivergenceRate(self):
-        """返回发散率 (0.0 ~ 1.0) | Return divergence rate"""
-        if self._TotalBranches == 0:
-            return 0.0
-        return self._DivergentBranches / self._TotalBranches
+        BranchGroups = {}
+        for (Bid, Wid, Lid, Site), counter in PerThreadCounts.items():
+            Key = (Bid, Wid, Site)
+            if Key not in BranchGroups:
+                BranchGroups[Key] = set()
+            BranchGroups[Key].add(tuple(sorted(counter.items())))
 
-    def GetTotalBranches(self):
-        return self._TotalBranches
+        for Key, lane_set in LanesAtSite.items():
+            Bid, Wid, Site = Key
+            ExpectedLanes = min(32, BlockDimX - Wid * 32) if Wid * 32 < BlockDimX else 0
+            if len(lane_set) < ExpectedLanes:
+                BranchGroups[Key].add(())
 
-    def GetDivergentBranches(self):
-        return self._DivergentBranches
+        TotalBranches = len(BranchGroups)
+        DivergentBranches = sum(1 for counters in BranchGroups.values() if len(counters) > 1)
+        DivergenceRate = (DivergentBranches / TotalBranches
+                          if TotalBranches > 0 else 0.0)
+
+        return {
+            'TotalBranches': TotalBranches,
+            'DivergentBranches': DivergentBranches,
+            'DivergenceRate': DivergenceRate,
+        }

@@ -214,11 +214,22 @@ class DeviceReport:
     def ExecutionTimestamps(self, Value):
         self._ExecutionTimestamps = Value
 
+    @property
+    def DeviceId(self):
+        """
+        int: 产生此报告的 GPU 设备 ID | GPU device ID that produced this report.
+        """
+        return self._DeviceId
+
+    @DeviceId.setter
+    def DeviceId(self, Value):
+        self._DeviceId = Value
+
     # __str__ 定义 print(report) 时的输出格式
     # __str__ defines the output format when print(report) is called
     def __str__(self):
         Lines = []
-        Lines.append("=== DeviceReport ===")
+        Lines.append(f"=== DeviceReport (Device {self._DeviceId}) ===")
         Lines.append(f"HasRace:         {self._HasRace}")
         if self._HasRace:
             for R in self._RaceDetails:

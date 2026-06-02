@@ -12,14 +12,12 @@
 # CUDASimulator 管理 N 个 _DeviceEngine 实例，提供统一 API。
 # CUDASimulator manages N _DeviceEngine instances, providing a unified API.
 
-from collections import Counter
-from Cemu.Memory import DeviceBuffer, AccessRecord, SyncRecord, BranchRecord
+from Cemu.Memory import DeviceBuffer, AccessRecord, SyncRecord, SharedMemoryManager
 from Cemu.Context import KernelContext, DeadlockError
 from Cemu.Instrumenter import Instrumenter
 from Cemu.Scheduler import WarpScheduler
 from Cemu.Report import DeviceReport, MultiGPUReport
 from Cemu.Analysis.RaceDetector import RaceDetector, RaceRecord
-from Cemu.Analysis.BankAnalyzer import BankAnalyzer
 from Cemu.Analysis.CoalescingAnalyzer import CoalescingAnalyzer
 from Cemu.Analysis.DivergenceAnalyzer import DivergenceAnalyzer
 from Cemu.Analysis.OccupancyCalculator import OccupancyCalculator
@@ -63,32 +61,7 @@ class _DeviceEngine:
 
         self._Buffers = []           # 此设备上的所有 DeviceBuffer | All DeviceBuffers on this device
         self._LastReport = None      # 上次 Run() 的结果 | Result from last Run()
-        self._BankAnalyzer = BankAnalyzer()  # Bank 冲突分析器（每个设备一个）| Bank conflict analyzer (per device)
-
-        # 共享内存缓存（Block 隔离）| Shared memory cache (per-block isolation)
-        self._BlockSharedArrays = {}  # BlockId -> {(Size, DType): SharedArray}
-        self._BlockSharedBytes = {}   # BlockId -> int 总字节数 | Total bytes allocated
-
-    def _GetSharedArrayCache(self, BlockId):
-        """
-        获取指定 Block 的共享数组缓存字典。
-        Get the shared array cache dict for a given block.
-        
-        :param BlockId: Block 索引
-        :return: dict {(Size, DType): SharedArray}
-        """
-        if BlockId not in self._BlockSharedArrays:
-            self._BlockSharedArrays[BlockId] = {}  # 如不存在则创建空字典
-        return self._BlockSharedArrays[BlockId]
-
-    def _GetBlockSharedBytes(self, BlockId):
-        """获取指定 Block 已分配的共享内存字节数 | Get shared bytes for a block"""
-        # dict.get(key, default) 返回 key 的值，不存在则返回 default
-        return self._BlockSharedBytes.get(BlockId, 0)
-
-    def _AddBlockSharedBytes(self, BlockId, Bytes):
-        """增加指定 Block 的共享内存计数 | Add to a block's shared memory count"""
-        self._BlockSharedBytes[BlockId] = self._BlockSharedBytes.get(BlockId, 0) + Bytes
+        self._SharedMemoryManager = SharedMemoryManager(MaxSharedMemoryPerBlock, DeviceId)
 
     def Malloc(self, Size, DType='float32'):
         """
@@ -163,6 +136,9 @@ class _DeviceEngine:
             AllTraces = []
             AllSnapshots = []
 
+            # 在首轮之前保存初始数据快照 | Save initial data snapshot before first round
+            self._SaveInitialData()
+
             for RoundIdx in range(FuzzRounds):
                 # 每轮开始前重置缓冲区到初始状态
                 self._ResetBuffers()
@@ -216,9 +192,7 @@ class _DeviceEngine:
         :return: list of AccessRecord/BranchRecord — 执行 Trace
         """
         # 重置 Block 级别的共享状态 | Reset block-level shared state
-        self._BlockSharedArrays = {}
-        self._BlockSharedBytes = {}
-        self._BankAnalyzer.Reset()
+        self._SharedMemoryManager.Reset()
 
         # 创建一个新的调度器 | Create a fresh scheduler
         Scheduler = WarpScheduler()
@@ -235,9 +209,7 @@ class _DeviceEngine:
                     ThreadIdxX=Tid,
                     BlockDimX=BlockDimX,
                     GridDimX=GridDimX,
-                    BankAnalyzer=self._BankAnalyzer,
-                    MaxSharedMemoryPerBlock=self.MaxSharedMemoryPerBlock,
-                    SimulatorRef=self     # 指向 _DeviceEngine，供 SharedArray 缓存使用
+                    SharedMemoryManager=self._SharedMemoryManager,
                 )
                 # 调用变换后的生成器函数，得到生成器对象
                 # Call the transformed generator function → returns a generator object
@@ -258,13 +230,7 @@ class _DeviceEngine:
         Reset all buffers to initial state before each fuzz round.
         """
         for Buf in self._Buffers:
-            if Buf._IsMutated:
-                # hasattr(obj, attr) 检查对象是否有指定属性
-                # hasattr(obj, attr) checks if object has the attribute
-                if not hasattr(Buf, '_InitialData'):
-                    # 首次修改时保存初始数据 | Save initial data before first mutation
-                    Buf._InitialData = list(Buf._Data)
-                # 恢复到初始数据 | Restore to initial data
+            if Buf._IsMutated and hasattr(Buf, '_InitialData'):
                 Buf._Data = list(Buf._InitialData)
                 Buf._IsMutated = False
 
@@ -291,6 +257,7 @@ class _DeviceEngine:
         :return: DeviceReport
         """
         Report = DeviceReport()
+        Report.DeviceId = self._DeviceId
 
         NumWarpsPerBlock = (BlockDimX + 31) // 32
 
@@ -302,54 +269,11 @@ class _DeviceEngine:
             # max() with key finds the element with largest Timestamp
             Report.ExecutionTimestamps = max(r.Timestamp for r in Trace)
 
-        # === 发散分析（从 BranchRecord，基于 Counter 计数）===
-        # 第 1 步：收集每线程在每个分支点的路径名计数
-        # Step 1: per-thread Counter(Path→count) per branch site
-        # (BlockId, WarpId, LaneId, BranchSite) → Counter('while'=5, 'while_back'=4)
-        PerThreadCounts = {}
-        LanesAtSite = {}  # (Bid, Wid, Site) → set of lane IDs that have records
-        for Rec in Trace:
-            if isinstance(Rec, BranchRecord):
-                Key = (Rec.BlockId, Rec.WarpId, Rec.LaneId, Rec.BranchSite)
-                if Key not in PerThreadCounts:
-                    PerThreadCounts[Key] = Counter()
-                PerThreadCounts[Key][Rec.Path] += 1
-
-                SiteKey = (Rec.BlockId, Rec.WarpId, Rec.BranchSite)
-                if SiteKey not in LanesAtSite:
-                    LanesAtSite[SiteKey] = set()
-                LanesAtSite[SiteKey].add(Rec.LaneId)
-
-        # 第 2 步：按 (BlockId, WarpId, BranchSite) 分组，
-        # 检查同一 warp 中不同线程的计数是否一致
-        # Step 2: group by warp+site, compare per-thread Counter tuples
-        BranchGroups = {}
-        for (Bid, Wid, Lid, Site), counter in PerThreadCounts.items():
-            Key = (Bid, Wid, Site)
-            if Key not in BranchGroups:
-                BranchGroups[Key] = set()
-            # Counter → (('path', count), ...) 可排序可比较
-            BranchGroups[Key].add(tuple(sorted(counter.items())))
-
-        # 第 3 步：处理"缺少记录"的线程（未进入 if 体 / 从未进入循环）
-        # Step 3: handle threads with NO records (didn't enter if body / never entered loop)
-        # 如果某 warp 某 site 的活跃 lane 数 < 该 warp 应有的 lane 数，
-        # 说明有些线程没有产生记录 → 添加空 Counter 代表这些线程
-        for Key, lane_set in LanesAtSite.items():
-            Bid, Wid, Site = Key
-            # 该 warp 应有的 lane 数 | Expected lanes in this warp
-            ExpectedLanes = min(32, BlockDimX - Wid * 32) if Wid * 32 < BlockDimX else 0
-            if len(lane_set) < ExpectedLanes:
-                BranchGroups[Key].add(())  # 空 tuple = 空 Counter
-
-        TotalBranches = len(BranchGroups)
-        # 如果同一 warp 中线程的 Counter 不一致 → 发散
-        # If counters differ across threads in the same warp → divergent
-        DivergentBranches = sum(1 for counters in BranchGroups.values() if len(counters) > 1)
-        Report.TotalBranches = TotalBranches
-        Report.DivergentBranches = DivergentBranches
-        Report.DivergenceRate = (DivergentBranches / TotalBranches
-                                 if TotalBranches > 0 else 0.0)
+        # === 发散分析 ===
+        div = DivergenceAnalyzer.FromTrace(Trace, BlockDimX)
+        Report.TotalBranches = div['TotalBranches']
+        Report.DivergentBranches = div['DivergentBranches']
+        Report.DivergenceRate = div['DivergenceRate']
 
         # === 竞争检测（Trace 分析）===
         TraceRaces = RaceDetector.FromTrace(Trace, GridDimX, NumWarpsPerBlock)
@@ -365,20 +289,21 @@ class _DeviceEngine:
                 Report.RaceDetails = Report.RaceDetails + FuzzRaces
 
         # === Bank 冲突分析 ===
-        Report.BankConflicts = self._BankAnalyzer.GetResults()
+        Report.BankConflicts = self._SharedMemoryManager.GetBankAnalyzer().GetResults()
+        conflicts = Report.BankConflicts
+        total_conflicts = sum(conflicts.values()) if conflicts else 0
+        total_shared = sum(1 for r in Trace if isinstance(r, AccessRecord) and r.MemoryType == 'shared')
+        Report.BankConflictRate = total_conflicts / total_shared if total_shared > 0 else 0.0
 
         # === 合并访问分析 ===
         CoalesceAnalyzer = CoalescingAnalyzer()
         GlobalWarpAccesses = {}
         for Rec in Trace:
-            # 只处理 AccessRecord 中的 global 类型访问
-            # Only process AccessRecord with MemoryType 'global'
             if not isinstance(Rec, AccessRecord) or Rec.MemoryType != 'global':
                 continue
-            # Key by (Timestamp, BlockId, WarpId) 对应一次 warp 指令
-            Key = (Rec.Timestamp, Rec.BlockId, Rec.WarpId)
+            Key = (Rec.BlockId, Rec.WarpId)
             if Key not in GlobalWarpAccesses:
-                GlobalWarpAccesses[Key] = [-1] * 32  # 32 个 Lane 的地址，-1 表示未激活
+                GlobalWarpAccesses[Key] = [-1] * 32
             if 0 <= Rec.LaneId < 32:
                 GlobalWarpAccesses[Key][Rec.LaneId] = Rec.Address
 
@@ -563,6 +488,9 @@ class CUDASimulator:
         for engine in self._Engines:
             if engine._KernelFn is not None:
                 Reports.append(engine.Run(Deterministic, FuzzRounds))
+
+        if not Reports:
+            raise RuntimeError("No kernel has been launched on any device. Call Launch() first.")
 
         if self._DeviceCount == 1:
             self._LastReport = Reports[0] if Reports else None

@@ -579,6 +579,8 @@ def Transform(KernelFunc):
     @return:            签名相同的生成器函数
 
     当 KernelFunc 不是函数时引发 TypeError。
+    当 KernelFunc 不含任何内存访问、同步或分支操作时引发 TypeError。
+    lambda 表达式不支持（无法获取源码）。
     """
 ```
 
@@ -680,11 +682,11 @@ def Occupancy(self):
       - MaxWarpsPerSM（模拟器配置）
 
     公式：
-      active_warps = min(
-          MaxWarpsPerSM,
-          floor(MaxSharedMemoryPerBlock / SharedMemoryPerBlock),
-          ThreadsPerBlock // WarpSize
-      )
+      warps_per_block = ThreadsPerBlock // WarpSize
+      max_blocks_by_warps = MaxWarpsPerSM // warps_per_block
+      max_blocks_by_shared = MaxSharedMemoryPerBlock // SharedMemoryPerBlock  （若 > 0）
+      max_blocks = min(max_blocks_by_warps, max_blocks_by_shared)
+      active_warps = max_blocks × warps_per_block
       occupancy = active_warps / MaxWarpsPerSM
     """
 ```
@@ -703,6 +705,10 @@ def FuzzRoundsUsed(self):
 @property
 def ExecutionTimestamps(self):
     """int: 总模拟时间戳滴答数（每个 yield = 1 滴答）。"""
+
+@property
+def DeviceId(self):
+    """int: 产生此报告的 GPU 设备 ID（0 .. DeviceCount-1）。"""
 ```
 
 ---
@@ -1181,8 +1187,10 @@ CUDASimulator.Run()  (DeviceCount > 1)
 | `ValueError` | `DeviceBuffer.Fill` | 长度不匹配 |
 | `TypeError` | `CUDASimulator.Launch` | KernelFn 不可调用 |
 | `TypeError` | `Instrumenter.Transform` | 输入不是函数 |
+| `TypeError` | `Instrumenter.Transform` | kernel 不含任何内存访问、同步或分支操作 |
+| `TypeError` | `Instrumenter.Transform` | kernel 是 lambda（无法获取源码） |
 | `TypeError` | `CUDASimulator.Memcpy` | Dst/Src 不是 DeviceBuffer |
-| `RuntimeError` | `CUDASimulator.Run` | 未启动 kernel |
+| `RuntimeError` | `CUDASimulator.Run` | 没有任何设备注册 kernel |
 | `RuntimeError` | `CUDASimulator.GetReport` | 尚未调用 Run |
 | `RuntimeError` | `KernelContext.SharedArray` | 超过 MaxSharedMemoryPerBlock |
 | `DeadlockError` | `KernelContext._CemuSync` | 不是所有线程都到达屏障 |

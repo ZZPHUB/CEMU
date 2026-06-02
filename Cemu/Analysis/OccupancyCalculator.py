@@ -33,7 +33,7 @@ class OccupancyCalculator:
         """
         计算理论 SM 占用率。
         Calculate theoretical SM occupancy.
-        
+
         :param ThreadsPerBlock:      每 Block 线程数（BlockDimX）
         :param SharedMemoryPerBlock: 每 Block 共享内存字节数
         :param MaxWarpsPerSM:        每 SM 最大 Warp 数（模拟器配置，默认 32）
@@ -41,20 +41,21 @@ class OccupancyCalculator:
         :param WarpSize:             Warp 大小（固定 32）
         :return:                     float 占用率 0.0 ~ 1.0
         """
-        # 最多能放的 Block 数（取整）| Max blocks that fit (floor division)
-        MaxBlocksPerSM = MaxSharedPerBlock // SharedMemoryPerBlock if SharedMemoryPerBlock > 0 else 32
+        if MaxWarpsPerSM <= 0:
+            return 0.0
 
-        # 三种限制下的活跃 warp 数 | Active warps under three constraints
-        # 1. SM 容量限制 | SM capacity limit
-        FromSM = MaxWarpsPerSM
-        # 2. 共享内存限制 | Shared memory limit
-        FromShared = MaxBlocksPerSM * (ThreadsPerBlock // WarpSize)
-        # 3. 线程数限制 | Thread count limit
-        FromThreads = ThreadsPerBlock // WarpSize
+        WarpsPerBlock = max(ThreadsPerBlock // WarpSize, 1)
 
-        # min() 取最小值 | Take the minimum of the three
-        ActiveWarps = min(FromSM, FromShared, FromThreads)
+        # Warp 容量限制：每 SM 最多多少个 Block | Warp capacity: max blocks per SM
+        MaxBlocksByWarps = MaxWarpsPerSM // WarpsPerBlock
 
-        # 占用率 = 活跃 warp / 最大 warp
-        # Occupancy = active warps / max warps
-        return ActiveWarps / MaxWarpsPerSM if MaxWarpsPerSM > 0 else 0.0
+        # 共享内存限制：共享内存能容纳多少个 Block | Shared memory: how many blocks fit
+        if SharedMemoryPerBlock > 0:
+            MaxBlocksByShared = MaxSharedPerBlock // SharedMemoryPerBlock
+        else:
+            MaxBlocksByShared = MaxBlocksByWarps
+
+        MaxBlocksPerSM = min(MaxBlocksByWarps, MaxBlocksByShared)
+        ActiveWarps = MaxBlocksPerSM * WarpsPerBlock
+
+        return ActiveWarps / MaxWarpsPerSM

@@ -5,7 +5,7 @@
 # 定义 KernelContext（每线程执行上下文）和 DeadlockError
 # Defines KernelContext (per-thread execution context) and DeadlockError
 
-from Cemu.Memory import SharedArray, SyncRecord, BranchRecord
+from Cemu.Memory import SharedMemoryManager, SyncRecord, BranchRecord
 
 
 class DeadlockError(RuntimeError):
@@ -34,27 +34,22 @@ class KernelContext:
     """
 
     def __init__(self, BlockIdxX, ThreadIdxX, BlockDimX, GridDimX,
-                 BankAnalyzer, MaxSharedMemoryPerBlock, SimulatorRef):
+                 SharedMemoryManager):
         """
-        :param BlockIdxX:              Block 在 Grid 中的索引 | Block index within grid
-        :param ThreadIdxX:             线程在 Block 中的索引 | Thread index within block
-        :param BlockDimX:              每 Block 的线程数 | Threads per block
-        :param GridDimX:               Block 数量 | Number of blocks
-        :param BankAnalyzer:           共享的 BankAnalyzer | Shared BankAnalyzer
-        :param MaxSharedMemoryPerBlock: 每 Block 最大共享内存（字节）| Max shared memory per block (bytes)
-        :param SimulatorRef:           引用回 DeviceEngine，用于访问共享状态 | Back-reference to DeviceEngine
+        :param BlockIdxX:           Block 在 Grid 中的索引 | Block index within grid
+        :param ThreadIdxX:          线程在 Block 中的索引 | Thread index within block
+        :param BlockDimX:           每 Block 的线程数 | Threads per block
+        :param GridDimX:            Block 数量 | Number of blocks
+        :param SharedMemoryManager: SharedMemoryManager 实例，管理共享内存缓存和 BankAnalyzer
         """
         self._BlockIdxX = BlockIdxX
         self._ThreadIdxX = ThreadIdxX
         self._BlockDimX = BlockDimX
         self._GridDimX = GridDimX
-        self._BankAnalyzer = BankAnalyzer
-        self._MaxSharedMemoryPerBlock = MaxSharedMemoryPerBlock
-        self._SimulatorRef = SimulatorRef  # 指向 _DeviceEngine，用于获取缓存等 | Points to _DeviceEngine for caches
-        self._Epoch = 0                    # 同步 epoch 计数器 | Synchronization epoch counter
-        self._WarpId = ThreadIdxX // 32    # Warp 索引 = 线程索引 / 32 | Warp index = threadIdx / 32
-        self._LaneId = ThreadIdxX % 32     # Lane 编号 = 线程索引 % 32 | Lane ID = threadIdx % 32
-        self._SharedAllocations = []       # 记录共享内存分配（用于占用率计算）| Track shared memory allocations
+        self._SharedMemoryManager = SharedMemoryManager
+        self._Epoch = 0
+        self._WarpId = ThreadIdxX // 32
+        self._LaneId = ThreadIdxX % 32
 
     # @property 装饰器让方法可以像属性一样访问
     # @property decorator allows accessing the method like an attribute
@@ -105,48 +100,18 @@ class KernelContext:
         """
         声明每 Block 共享内存，返回 SharedArray 实例。
         Declare per-block shared memory, returns a SharedArray instance.
-        
+
         所有同一 Block 的线程共享同一个 SharedArray 实例。
         All threads in the same block share the SAME SharedArray instance.
-        缓存保存在 _SimulatorRef（_DeviceEngine）中。
-        Cache stored in _SimulatorRef (_DeviceEngine).
-        
+
         :param Size:   元素数量 | Number of elements
         :param DType:  元素数据类型 | Element dtype
         :return:       SharedArray 实例 | SharedArray instance
         :raises RuntimeError: 超过最大共享内存限制 | Exceeds max shared memory limit
         """
-        # 每个 float32/int32 元素 4 字节 | Each float32/int32 element is 4 bytes
-        ElementSize = 4
-        TotalBytes = Size * ElementSize
-
-        # 从 _DeviceEngine 获取 Block 级别的共享数组缓存
-        # Get the block-level shared array cache from _DeviceEngine
-        Cache = self._SimulatorRef._GetSharedArrayCache(self._BlockIdxX)
-        CacheKey = (Size, DType)
-        if CacheKey in Cache:
-            return Cache[CacheKey]  # 如果已存在，直接返回缓存实例 | Return cached instance if exists
-
-        # 检查共享内存是否超限 | Check shared memory limit
-        CurrentTotal = self._SimulatorRef._GetBlockSharedBytes(self._BlockIdxX)
-        if CurrentTotal + TotalBytes > self._MaxSharedMemoryPerBlock:
-            raise RuntimeError(
-                f"Shared memory limit exceeded: {CurrentTotal + TotalBytes} > "
-                f"{self._MaxSharedMemoryPerBlock}"
-            )
-
-        # 创建新的 SharedArray，记录设备 ID
-        # Create new SharedArray, recording device ID
-        SA = SharedArray(
-            Size=Size, DType=DType,
-            BlockId=self._BlockIdxX,
-            BankAnalyzer=self._BankAnalyzer,
-            ElementSize=ElementSize,
-            DeviceId=self._SimulatorRef._DeviceId,
+        return self._SharedMemoryManager.GetOrCreateSharedArray(
+            self._BlockIdxX, Size, DType
         )
-        Cache[CacheKey] = SA                                 # 缓存 | Cache it
-        self._SimulatorRef._AddBlockSharedBytes(self._BlockIdxX, TotalBytes)  # 更新内存占用 | Update memory usage
-        return SA
 
     def SyncThreads(self):
         """
@@ -203,19 +168,4 @@ class KernelContext:
             Path=Path,
         )
 
-    def GetTotalSharedMemoryBytes(self):
-        """
-        返回当前线程已分配的共享内存总字节数。
-        Return total shared memory bytes allocated by this thread.
-        
-        :return: int 字节数 | int byte count
-        """
-        Total = 0
-        # for 循环遍历所有已记录的内存分配
-        # for loop iterates over all recorded memory allocations
-        for Size, DType in self._SharedAllocations:
-            # 64 位类型每个元素 8 字节，否则 4 字节
-            # 64-bit types: 8 bytes per element, otherwise 4
-            ElemSize = 8 if DType in ('float64', 'int64') else 4
-            Total += Size * ElemSize
-        return Total
+
